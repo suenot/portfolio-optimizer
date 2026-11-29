@@ -100,7 +100,13 @@ export async function remoteDaily(base:string,symbol:string,exchange:string,rang
   }
   return {closes,chunks};
 }
+let basketBusy=false;
 export async function readBasket(query:Query,source:"warehouse_http"|"warehouse_parquet",load:(symbol:string)=>Promise<SourceResult>){
+  if(basketBusy)throw Error("Warehouse reader busy");
+  basketBusy=true;
+  try{return await readBasketOnce(query,source,load);}finally{basketBusy=false;}
+}
+async function readBasketOnce(query:Query,source:"warehouse_http"|"warehouse_parquet",load:(symbol:string)=>Promise<SourceResult>){
   const results:Record<string,DailyClose[]>={},chunks:Record<string,Chunk[]>={};
   // Sequential symbols/chunks keep upstream and local memory bounded.
   for(const symbol of query.symbols){

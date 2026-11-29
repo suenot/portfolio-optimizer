@@ -96,3 +96,28 @@ pyarrow in a research Python environment and set PARQUET_FIXTURE_PYTHON to
 that interpreter; run node --experimental-strip-types --test test/*.test.mjs.
 Run NODE=/path/to/node /path/to/python test/warehouse-route-smoke.py
 from repo root. No production build or browser UI test in this milestone.
+
+### Private optimizer-reader integration (disabled by default)
+
+GET /api/internal/warehouse-daily accepts only exact exchange, comma-separated
+distinct symbols, start and end (inclusive 101–366 completed UTC days), no
+caller-provided destination. Enable with explicit WAREHOUSE_INTERNAL_MODE
+(http or parquet), WAREHOUSE_EXCHANGE, WAREHOUSE_INTERNAL_TOKEN (dedicated
+43-character random base64url, separate from optimizer-service/OAuth keys),
+and WAREHOUSE_URL (fixed http://127.0.0.1:port/api/v1) or WAREHOUSE_DATA_DIR.
+The internal reader never falls back to another source or venue.
+The authorized gateway sends Authorization: Bearer and X-Warehouse-Nonce
+(fresh 43-character base64url). A successful response is bounded to 512 KiB
+and X-Warehouse-MAC is lowercase hex HMAC-SHA256 over
+"portfolio.warehouse_daily.v1\n" + nonce + "\n" + exact UTF-8 body.
+Errors are generic, unsigned and no-store; no redirects or browser Origin.
+This is a shared-secret reader attestation, not a signature from the exchange.
+Market type and historical point-in-time remain unverified. The existing
+public klines route is unchanged in contract; basket loading has a best-effort
+single in-process slot (not a distributed quota). No live configuration or
+deployment applied. For network separation a reviewed private authenticated
+transport is still required.
+
+Tests: node --experimental-strip-types --test test/warehouse-internal.test.mjs.
+The cross-repository pipe fixture test/warehouse-reader-pipe.mjs uses generated
+minute rows only; no actual warehouse traffic, sockets or production keys.
