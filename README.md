@@ -121,3 +121,13 @@ transport is still required.
 Tests: node --experimental-strip-types --test test/warehouse-internal.test.mjs.
 The cross-repository pipe fixture test/warehouse-reader-pipe.mjs uses generated
 minute rows only; no actual warehouse traffic, sockets or production keys.
+
+The explicit test-only reader pipe also supports a captured read-only
+Parquet snapshot via AGENT_TEST_WAREHOUSE_SNAPSHOT (fixture only). It checks
+the fixed eight-file manifest before serving the actual strict reader and
+never falls back to live HTTP. Workspace acceptance on 2026-11-29: actual
+server1 legacy flat BTCUSDT/ETHUSDT Jan–Apr 2025 files, 3,809,322 bytes,
+101 complete days each, 290,880 unique minutes, 220ms local reader; seven
+public BTC daily closes matched exactly. Public month transfer failed at the
+15s budget; actual deployment/TLS performance not established. Captured
+files and reports are outside this repo in workspace console, not committed.
