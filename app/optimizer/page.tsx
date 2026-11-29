@@ -214,12 +214,18 @@ export default function OptimizerPage() {
       const klinesRes = await fetch(
         `/api/klines?symbols=${encodeURIComponent(symbolsParam)}&start=${dateRange.start}&end=${dateRange.end}`
       );
-      if (!klinesRes.ok) throw new Error('Failed to fetch price data');
-
-      const pricesRaw: Record<string, { timestamp: string; close: number }[]> = await klinesRes.json();
+      const payload = await klinesRes.json();
+      if (!klinesRes.ok) throw new Error(payload.error || 'Failed to fetch price data');
+      if (payload.schema_version !== 'portfolio.warehouse_daily.v1' ||
+          payload.provenance?.daily_coverage !== '1440_unique_minutes') throw new Error('Unverified warehouse response');
+      const pricesRaw: Record<string, { timestamp: string; close: number }[]> = payload.series;
 
       // Require all selected assets and one common consecutive UTC-day axis.
       const { prices, dates } = alignDaily(pricesRaw, assets.map(a => a.ticker));
+      if (dates[0] !== dateRange.start || dates.at(-1) !== dateRange.end ||
+          payload.provenance.start !== dateRange.start || payload.provenance.end !== dateRange.end) {
+        throw new Error('Incomplete requested UTC date range');
+      }
 
       setLoadingPhase('Running all 12 algorithms…');
 
@@ -243,7 +249,7 @@ export default function OptimizerPage() {
 
       const elapsedMs = Date.now() - startRef.current;
 
-      setSampleRange(dates[0]+ " – " + dates.at(-1) + " · " + dates.length + " daily closes");
+      setSampleRange(dates[0]+ " – " + dates.at(-1) + " · " + dates.length + " complete UTC daily closes · " + payload.provenance.exchange + " · market type unverified");
       setBenchmark(benchData.results);
       setBenchElapsedMs(elapsedMs);
       setAssetStats(benchData.assetStats || {});

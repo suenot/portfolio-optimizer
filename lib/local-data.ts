@@ -1,101 +1,42 @@
-/**
- * Direct parquet reader from local filesystem.
- * Reads warehouse-format data: DATA_DIR/{SYMBOL}/klines_1m/YYYY-MM.parquet
- *
- * Set WAREHOUSE_DATA_DIR env to use direct file reading (no warehouse server needed).
- */
-
-import fs from "fs";
-import path from "path";
-import { parquetRead } from "hyparquet";
+/** Strict local warehouse reader. Only one declared venue; flat legacy = binance. */
+import fs from "node:fs";
+import path from "node:path";
+import { parquetReadObjects, parquetMetadataAsync } from "hyparquet";
 import { compressors } from "hyparquet-compressors";
+import { digest, minuteCloses, monthRanges, validSymbol, validVenue, MAX_CHUNK_BYTES, type Range, type SourceResult } from "./warehouse-daily.ts";
 
-export function getDataDir(): string | null {
-  return process.env.WAREHOUSE_DATA_DIR || null;
+export function getDataDir():string|null{return process.env.WAREHOUSE_DATA_DIR||null;}
+export function listSymbols(dataDir:string):string[]{
+  if(!fs.existsSync(dataDir))return [];
+  return fs.readdirSync(dataDir,{withFileTypes:true}).filter(e=>e.isDirectory()&&validSymbol(e.name)).map(e=>e.name).sort();
 }
-
-export function listSymbols(dataDir: string): string[] {
-  if (!fs.existsSync(dataDir)) return [];
-  const entries = fs.readdirSync(dataDir, { withFileTypes: true });
-  return entries
-    .filter((e) => e.isDirectory() && !e.name.startsWith("."))
-    .map((e) => e.name)
-    .sort();
+function fileWithin(root:string,file:string):string{
+  const real=fs.realpathSync(file);
+  if(real!==file||!real.startsWith(root+path.sep)||!fs.statSync(real).isFile())throw Error("Invalid local warehouse path");
+  return real;
 }
-
-function listMonthFiles(dataDir: string, symbol: string, start?: string, end?: string): string[] {
-  const klinesDir = path.join(dataDir, symbol, "klines_1m");
-  if (!fs.existsSync(klinesDir)) return [];
-
-  let files = fs
-    .readdirSync(klinesDir)
-    .filter((f) => f.endsWith(".parquet"))
-    .sort();
-
-  if (start) {
-    const startMonth = start.slice(0, 7);
-    files = files.filter((f) => f.replace(".parquet", "") >= startMonth);
+export async function loadDailyCloses(dataDir:string,symbol:string,exchange:string,range:Range,signal:AbortSignal):Promise<SourceResult>{
+  if(!validSymbol(symbol)||!validVenue(exchange))throw Error("Invalid source selection");
+  const root=fs.realpathSync(dataDir),dir=path.join(root,symbol,"klines_1m");
+  const closes:SourceResult["closes"]=[],chunks:SourceResult["chunks"]=[];
+  for(const r of monthRanges(range)){
+    signal.throwIfAborted();
+    const name=r.start.slice(0,7)+".parquet";
+    const candidates=[path.join(dir,exchange,name)];
+    if(exchange==="binance")candidates.push(path.join(dir,name));
+    const files=candidates.filter(f=>fs.existsSync(f));
+    // Refuse ambiguous overlap rather than merging legacy and venue files.
+    if(files.length!==1)throw Error("Missing or ambiguous monthly source");
+    const file=fileWithin(root,files[0]);
+    if(fs.statSync(file).size>MAX_CHUNK_BYTES)throw Error("Parquet chunk too large");
+    const raw=fs.readFileSync(file);
+    if(raw.byteLength>MAX_CHUNK_BYTES)throw Error("Parquet chunk too large");
+    const buffer=raw.buffer.slice(raw.byteOffset,raw.byteOffset+raw.byteLength) as ArrayBuffer;
+    const metadata=await parquetMetadataAsync(buffer);
+    if(metadata.num_rows>BigInt(31*1440))throw Error("Too many parquet rows");
+    const rows=await parquetReadObjects({file:buffer,metadata,columns:["timestamp","open","high","low","close","volume"],compressors});
+    const days=minuteCloses(rows,r,true);
+    closes.push(...days);chunks.push(digest(raw,r,days));
   }
-  if (end) {
-    const endMonth = end.slice(0, 7);
-    files = files.filter((f) => f.replace(".parquet", "") <= endMonth);
-  }
-
-  return files.map((f) => path.join(klinesDir, f));
-}
-
-async function readParquetFile(filePath: string): Promise<{ timestamp: number; close: number }[]> {
-  const buffer = fs.readFileSync(filePath);
-  const arrayBuffer = buffer.buffer.slice(
-    buffer.byteOffset,
-    buffer.byteOffset + buffer.byteLength
-  );
-
-  const rows: { timestamp: number; close: number }[] = [];
-
-  await parquetRead({
-    file: arrayBuffer,
-    columns: ["timestamp", "close"],
-    compressors,
-    onComplete: (data: unknown[][]) => {
-      for (const row of data) {
-        rows.push({ timestamp: row[0] as number, close: row[1] as number });
-      }
-    },
-  });
-
-  return rows;
-}
-
-export async function loadDailyCloses(
-  dataDir: string,
-  symbol: string,
-  start?: string,
-  end?: string
-): Promise<{ timestamp: string; close: number }[]> {
-  const files = listMonthFiles(dataDir, symbol, start, end);
-  if (files.length === 0) return [];
-
-  const allRows: { timestamp: number; close: number }[] = [];
-  for (const file of files) {
-    try {
-      const rows = await readParquetFile(file);
-      allRows.push(...rows);
-    } catch {
-      // skip corrupted files
-    }
-  }
-
-  if (allRows.length === 0) return [];
-
-  const dayMap = new Map<string, { timestamp: string; close: number }>();
-  for (const r of allRows) {
-    const date = new Date(r.timestamp * 1000);
-    const day = date.toISOString().slice(0, 10);
-    if (start && day < start) continue;
-    if (end && day > end) continue;
-    dayMap.set(day, { timestamp: day, close: r.close });
-  }
-
-  return [...dayMap.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  return {closes,chunks};
 }
