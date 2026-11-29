@@ -4,26 +4,14 @@ export interface OptResult {
   weights: number[];   // 0-100 per asset, parallel to input
   ret: number;         // annualized return
   vol: number;         // annualized volatility
-  sharpe: number;
-  sortino: number;
+  sharpe: number | null;
+  sortino: number | null;
   maxDD: number;       // max drawdown (positive fraction)
   backend?: "rust" | "typescript" | "analytical" | "simulated";
   elapsedMs?: number;
 }
 
-export type Method =
-  | "hrp"
-  | "herc"
-  | "ghrp"
-  | "mhrp"
-  | "mvo"
-  | "black_litterman"
-  | "nco"
-  | "entropy_pooling"
-  | "olps"
-  | "rba"
-  | "tic"
-  | "pipeline";
+export type { Method } from "./optimization-data";
 
 // Known asset metadata (colors + display names)
 export const ASSET_UNIVERSE: Record<string, { name: string; color: string }> = {
@@ -68,63 +56,4 @@ export function getAssetColor(ticker: string, idx: number): string {
 
 export function getAssetName(ticker: string): string {
   return ASSET_UNIVERSE[ticker]?.name ?? ticker;
-}
-
-// ── Efficient frontier (simulated, for visualization) ──────────────
-
-export interface FrontierPoint {
-  vol: number;
-  ret: number;
-  sharpe: number;
-}
-
-export interface AssetPoint {
-  ticker: string;
-  vol: number;
-  ret: number;
-  color: string;
-}
-
-/** Generate frontier from real per-asset stats (returned by API) */
-export function generateFrontierFromStats(
-  assetStats: Record<string, { annRet: number; annVol: number }>,
-  tickers: string[],
-  points = 50
-): FrontierPoint[] {
-  const validTickers = tickers.filter((t) => assetStats[t]);
-  if (validTickers.length < 2) return [];
-
-  const stats = validTickers.map((t) => assetStats[t]);
-  const rf = 0.05;
-
-  // Min-vol: weight ∝ 1/vol²; Max-ret: weight ∝ ret
-  const minVolScores = stats.map(({ annVol }) => 1 / Math.max(annVol ** 2, 0.0001));
-  const maxRetScores = stats.map(({ annRet }) => Math.max(annRet, 0.001));
-
-  const sumMV = minVolScores.reduce((a, b) => a + b, 0);
-  const sumMR = maxRetScores.reduce((a, b) => a + b, 0);
-  const wMV = minVolScores.map((s) => s / sumMV);
-  const wMR = maxRetScores.map((s) => s / sumMR);
-
-  const result: FrontierPoint[] = [];
-  for (let i = 0; i < points; i++) {
-    const t = i / (points - 1);
-    const w = wMV.map((mv, idx) => mv * (1 - t) + wMR[idx] * t);
-
-    let portRet = 0, portVol = 0;
-    for (let j = 0; j < validTickers.length; j++) {
-      portRet += w[j] * stats[j].annRet;
-      portVol += w[j] * stats[j].annVol;
-    }
-    // Mild diversification discount
-    portVol *= 0.5 + Math.sqrt(1 / Math.sqrt(validTickers.length));
-    portVol = Math.max(portVol, 0.01);
-
-    result.push({
-      vol: portVol,
-      ret: portRet,
-      sharpe: (portRet - rf) / portVol,
-    });
-  }
-  return result;
 }

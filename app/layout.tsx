@@ -12,7 +12,7 @@ const inter = Inter({
 export const metadata: Metadata = {
   title: "Portfolio Optimizer — marketmaker.cc",
   description:
-    "Advanced portfolio optimization powered by modern portfolio theory. Maximize Sharpe ratio, minimize variance, and discover efficient frontiers.",
+    "Advanced portfolio optimization powered by modern portfolio theory. Compare portfolio methods using historical risk and return.",
 };
 
 export default function RootLayout({

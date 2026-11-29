@@ -11,9 +11,9 @@ import {
 } from 'lucide-react';
 import {
   ASSET_UNIVERSE, PALETTE, getAssetColor, getAssetName,
-  generateFrontierFromStats,
   type OptResult, type Method,
 } from '@/lib/optimizer';
+import { alignDaily } from '@/lib/optimization-data';
 
 // ─── Types ────────────────────────────────────────────────────────
 
@@ -26,8 +26,8 @@ interface BenchmarkRow {
   weights: Record<string, number>;
   ret: number;
   vol: number;
-  sharpe: number;
-  sortino: number;
+  sharpe: number | null;
+  sortino: number | null;
   maxDD: number;
   elapsedUs: number;
 }
@@ -54,13 +54,13 @@ const METHODS: { id: Method; label: string; desc: string }[] = [
   { id: 'ghrp',            label: 'GHRP',            desc: 'Generalized HRP (genetic ordering)' },
   { id: 'mhrp',            label: 'MHRP',            desc: 'Modified HRP (EWMA + shrinkage)' },
   { id: 'mvo',             label: 'MVO',             desc: 'Mean-Variance (Markowitz)' },
-  { id: 'black_litterman', label: 'Black-Litterman', desc: 'Equilibrium returns + views' },
+  { id: 'black_litterman', label: 'Black-Litterman', desc: 'Equilibrium prior (no external views)' },
   { id: 'nco',             label: 'NCO',             desc: 'Nested Clustered Optimization' },
-  { id: 'entropy_pooling', label: 'Entropy Pooling', desc: 'Min relative-entropy posterior' },
+  { id: 'entropy_pooling', label: 'Entropy Pooling', desc: 'Uniform scenario prior (no external views)' },
   { id: 'olps',            label: 'OLPS',            desc: 'Online Portfolio Selection' },
   { id: 'rba',             label: 'RBA',             desc: 'Robust Bayesian Allocation' },
   { id: 'tic',             label: 'TIC',             desc: 'Theory-Implied Correlation' },
-  { id: 'pipeline',        label: 'Pipeline',        desc: 'Composite: HRP + long/short + CVaR' },
+  { id: 'pipeline',        label: 'Pipeline',        desc: 'Composite long-only projection; no cash overlay guarantee' },
 ];
 
 // Default window sits inside the warehouse's available coverage
@@ -73,7 +73,7 @@ const DEFAULT_END = '2026-02-28';
 function MetricCard({
   icon: Icon, label, value, suffix = '', color, sub,
 }: {
-  icon: React.ElementType; label: string; value: number | string;
+  icon: React.ElementType; label: string; value: number | string | null;
   suffix?: string; color?: string; sub?: string;
 }) {
   return (
@@ -94,7 +94,7 @@ function MetricCard({
       <div>
         <span className="text-2xl font-black"
           style={{ color: color || 'var(--foreground)', fontFamily: 'var(--font-mono)' }}>
-          {typeof value === 'number' ? value.toFixed(2) : value}{suffix}
+          {typeof value === 'number' ? value.toFixed(2) : value ?? 'N/A'}{suffix}
         </span>
         {sub && <p className="text-xs mt-0.5" style={{ color: 'var(--muted)' }}>{sub}</p>}
       </div>
@@ -141,6 +141,7 @@ export default function OptimizerPage() {
   const [loadingPhase, setLoadingPhase] = useState('');
   const [result, setResult] = useState<OptResult | null>(null);
   const [optimizedWeights, setOptimizedWeights] = useState<number[] | null>(null);
+  const [sampleRange,setSampleRange] = useState<string | null>(null);
   const [assetStats, setAssetStats] = useState<Record<string, { annRet: number; annVol: number }>>({});
   const [activeTab, setActiveTab] = useState<TabId>('results');
   const [newTicker, setNewTicker] = useState('');
@@ -163,20 +164,22 @@ export default function OptimizerPage() {
 
   const handleAddAsset = useCallback(() => {
     const ticker = newTicker.toUpperCase().trim();
-    if (!ticker) return;
+    if (loading || !ticker || assets.length >= 20) return;
     if (assets.some((a) => a.ticker === ticker)) return;
     setAssets((prev) => [...prev, { id: Date.now().toString(), ticker }]);
     setNewTicker('');
     setResult(null);
     setOptimizedWeights(null);
     setBenchmark(null);
-  }, [newTicker, assets]);
+    setAssetStats({});setSampleRange(null);
+  }, [newTicker, assets, loading]);
 
   const handleRemoveAsset = useCallback((id: string) => {
     setAssets((prev) => prev.filter((a) => a.id !== id));
     setResult(null);
     setOptimizedWeights(null);
     setBenchmark(null);
+    setAssetStats({});setSampleRange(null);
   }, []);
 
   // ── Optimization ──────────────────────────────────────────────
@@ -200,6 +203,7 @@ export default function OptimizerPage() {
   const handleOptimize = useCallback(async () => {
     if (assets.length < 2) return;
     setLoading(true);
+    setResult(null);setOptimizedWeights(null);setBenchmark(null);setAssetStats({});setSampleRange(null);
     setError(null);
     setLoadingPhase('Fetching price data…');
     startRef.current = Date.now();
@@ -214,19 +218,8 @@ export default function OptimizerPage() {
 
       const pricesRaw: Record<string, { timestamp: string; close: number }[]> = await klinesRes.json();
 
-      const prices: Record<string, number[]> = {};
-      for (const [sym, rows] of Object.entries(pricesRaw)) {
-        if (rows.length >= 10) prices[sym] = rows.map((r) => r.close);
-      }
-
-      const validTickers = assets.map((a) => a.ticker).filter((t) => prices[t]);
-      if (validTickers.length < 2) {
-        setError(
-          `Not enough price data. Got data for: ${Object.keys(prices).join(', ') || 'none'}. ` +
-          'Check symbol names and date range.'
-        );
-        return;
-      }
+      // Require all selected assets and one common consecutive UTC-day axis.
+      const { prices, dates } = alignDaily(pricesRaw, assets.map(a => a.ticker));
 
       setLoadingPhase('Running all 12 algorithms…');
 
@@ -235,7 +228,7 @@ export default function OptimizerPage() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          prices: Object.fromEntries(validTickers.map((t) => [t, prices[t]])),
+          prices, dates,
         }),
       });
       if (!benchRes.ok) {
@@ -250,12 +243,13 @@ export default function OptimizerPage() {
 
       const elapsedMs = Date.now() - startRef.current;
 
+      setSampleRange(dates[0]+ " – " + dates.at(-1) + " · " + dates.length + " daily closes");
       setBenchmark(benchData.results);
       setBenchElapsedMs(elapsedMs);
       setAssetStats(benchData.assetStats || {});
 
       // 3. Show the selected method in the single-method tabs.
-      const sel = benchData.results.find((r) => r.method === method) ?? benchData.results[0];
+      const sel = benchData.results.find((r) => r.method === method);
       if (sel) applyRow(sel, elapsedMs);
       setActiveTab('results');
     } catch (e) {
@@ -285,9 +279,7 @@ export default function OptimizerPage() {
       }))
     : [];
 
-  const frontierData = Object.keys(assetStats).length >= 2
-    ? generateFrontierFromStats(assetStats, assets.map((a) => a.ticker))
-    : [];
+  const frontierData = benchmark ?? [];
 
   const assetPoints = assets
     .filter((a) => assetStats[a.ticker])
@@ -298,14 +290,12 @@ export default function OptimizerPage() {
       color: getAssetColor(a.ticker, i),
     }));
 
-  const optPoint = frontierData.reduce(
-    (best, p) => (p.sharpe > best.sharpe ? p : best),
-    frontierData[0] || { vol: 0, ret: 0, sharpe: 0 }
-  );
+  const ranked = frontierData.filter(p=>p.sharpe!==null);
+  const optPoint = ranked.reduce<BenchmarkRow|undefined>((best,p)=>!best||(p.sharpe??-Infinity)>(best.sharpe??-Infinity)?p:best,undefined);
 
   const tabs: { id: TabId; label: string }[] = [
     { id: 'results', label: 'Results' },
-    { id: 'frontier', label: 'Efficient Frontier' },
+    { id: 'frontier', label: 'Method Risk / Return' },
     { id: 'allocation', label: 'Allocation Table' },
     { id: 'compare', label: 'Compare Methods' },
   ];
@@ -314,6 +304,8 @@ export default function OptimizerPage() {
     ? [...benchmark].sort((a, b) => {
         const av = a[sortKey];
         const bv = b[sortKey];
+        if(av===null)return bv===null?0:1;
+        if(bv===null)return -1;
         const cmp =
           typeof av === 'number' && typeof bv === 'number'
             ? av - bv
@@ -321,7 +313,7 @@ export default function OptimizerPage() {
         return sortDir === 'desc' ? -cmp : cmp;
       })
     : [];
-  const bestSharpe = benchmark ? Math.max(...benchmark.map((r) => r.sharpe)) : -Infinity;
+  const bestSharpe = optPoint?.sharpe ?? null;
 
   const allSymbols = availableSymbols.length > 0
     ? availableSymbols
@@ -371,7 +363,8 @@ export default function OptimizerPage() {
                   <input
                     type="date"
                     value={dateRange[key]}
-                    onChange={(e) => setDateRange((prev) => ({ ...prev, [key]: e.target.value }))}
+                    disabled={loading}
+                    onChange={(e) => {setDateRange((prev) => ({ ...prev, [key]: e.target.value }));setResult(null);setOptimizedWeights(null);setBenchmark(null);setAssetStats({});setSampleRange(null);}}
                     className="flex-1 text-xs rounded-lg px-2 py-1.5 outline-none"
                     style={{
                       background: 'var(--card)',
@@ -426,7 +419,7 @@ export default function OptimizerPage() {
                         </div>
                       )}
                     </div>
-                    <button onClick={() => handleRemoveAsset(asset.id)}
+                    <button disabled={loading} onClick={() => handleRemoveAsset(asset.id)}
                       className="flex-shrink-0 w-6 h-6 rounded-lg flex items-center justify-center hover:opacity-80"
                       style={{ background: 'hsla(0,72%,51%,0.15)', color: 'var(--red)' }}
                       aria-label={`Remove ${asset.ticker}`}>
@@ -468,7 +461,7 @@ export default function OptimizerPage() {
             </div>
             <button
               onClick={handleAddAsset}
-              disabled={!newTicker.trim()}
+              disabled={loading || !newTicker.trim()}
               className="flex items-center justify-center gap-1.5 w-full py-2 rounded-lg text-xs font-bold transition-all duration-200 disabled:opacity-40"
               style={{
                 background: 'hsla(245,72%,60%,0.2)',
@@ -488,7 +481,7 @@ export default function OptimizerPage() {
             </span>
             <div className="flex flex-col gap-2">
               {METHODS.map((m) => (
-                <button key={m.id}
+                <button key={m.id} disabled={loading}
                   onClick={() => {
                     setMethod(m.id);
                     const row = benchmark?.find((r) => r.method === m.id);
@@ -625,12 +618,13 @@ export default function OptimizerPage() {
                 </div>
               ) : (
                 <>
+                  {sampleRange && <p className="text-xs mb-3" style={{color:"var(--muted)"}}>{sampleRange} · In-sample · daily rebalanced · gross of costs</p>}
                   <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-4">
                     <MetricCard icon={TrendingUp} label="Sharpe Ratio" value={result.sharpe}
                       color="var(--accent-dark)" sub="Risk-adjusted return" />
-                    <MetricCard icon={Activity} label="Exp. Return"
+                    <MetricCard icon={Activity} label="Hist. Return"
                       value={+(result.ret * 100).toFixed(1)} suffix="%"
-                      color="var(--green)" sub="Annual (from prices)" />
+                      color="var(--green)" sub="365-day arithmetic; in-sample" />
                     <MetricCard icon={BarChart3} label="Volatility"
                       value={+(result.vol * 100).toFixed(1)} suffix="%"
                       color="hsl(40 100% 60%)" sub="Annualized std dev" />
@@ -678,7 +672,7 @@ export default function OptimizerPage() {
                         style={{ background: 'hsla(240,10%,5.5%,0.6)', border: '1px solid var(--border)' }}>
                         <h3 className="text-xs font-bold uppercase tracking-widest mb-4"
                           style={{ color: 'var(--muted)' }}>
-                          Efficient Frontier Preview
+                          Method Risk / Return Preview
                         </h3>
                         <ResponsiveContainer width="100%" height={260}>
                           <ScatterChart margin={{ top: 10, right: 20, bottom: 20, left: 0 }}>
@@ -689,11 +683,10 @@ export default function OptimizerPage() {
                             <YAxis dataKey="ret" tickFormatter={(v: number) => `${(v * 100).toFixed(0)}%`}
                               tick={{ fill: 'var(--muted)', fontSize: 10 }}
                               axisLine={{ stroke: 'var(--border)' }} tickLine={false} />
-                            <Scatter name="Frontier" data={frontierData}
+                            <Scatter name="Tested methods" data={frontierData}
                               fill="hsla(245,72%,60%,0.6)"
-                              line={{ stroke: 'hsl(245 72% 60%)', strokeWidth: 2 }}
-                              lineType="joint" shape={<circle r={2} />} />
-                            <Scatter name="Optimal" data={[optPoint]} shape={<OptimalDot />} />
+                              shape={<circle r={4} />} />
+                            {optPoint && <Scatter name="Highest sample Sharpe" data={[optPoint]} shape={<OptimalDot />} />}
                           </ScatterChart>
                         </ResponsiveContainer>
                       </div>
@@ -711,15 +704,15 @@ export default function OptimizerPage() {
               <div className="mb-4">
                 <h3 className="text-xs font-bold uppercase tracking-widest"
                   style={{ color: 'var(--muted)' }}>
-                  Efficient Frontier
+                  Method Risk / Return
                 </h3>
                 <p className="text-xs mt-1" style={{ color: 'var(--muted)', opacity: 0.7 }}>
-                  Risk vs. Return — computed from real price data. Star = Max Sharpe point.
+                  In-sample daily-rebalanced returns, gross of costs; star = highest defined Sharpe among tested methods. Not an efficient frontier or forecast.
                 </p>
               </div>
               {frontierData.length < 2 ? (
                 <p className="text-sm text-center py-16" style={{ color: 'var(--muted)' }}>
-                  Run optimization first to see the efficient frontier
+                  Run optimization first to see the method risk / return comparison
                 </p>
               ) : (
                 <ResponsiveContainer width="100%" height={480}>
@@ -733,7 +726,7 @@ export default function OptimizerPage() {
                       axisLine={{ stroke: 'var(--border)' }} tickLine={false} />
                     <YAxis dataKey="ret" name="Return"
                       tickFormatter={(v: number) => `${(v * 100).toFixed(0)}%`}
-                      label={{ value: 'Expected Return', angle: -90, position: 'insideLeft',
+                      label={{ value: 'Historical annualized return', angle: -90, position: 'insideLeft',
                         offset: 15, fill: 'var(--muted)', fontSize: 11 }}
                       tick={{ fill: 'var(--muted)', fontSize: 11 }}
                       axisLine={{ stroke: 'var(--border)' }} tickLine={false} />
@@ -746,12 +739,11 @@ export default function OptimizerPage() {
                           ? `${(n * 100).toFixed(1)}%` : n.toFixed(2);
                         return [formatted, String(name)];
                       }} />
-                    <Scatter name="Frontier" data={frontierData}
+                    <Scatter name="Tested methods" data={frontierData}
                       fill="hsla(245,72%,60%,0.4)"
-                      line={{ stroke: 'hsl(245 72% 60%)', strokeWidth: 2.5 }}
-                      lineType="joint" shape={<circle r={2.5} />} />
+                      shape={<circle r={5} />} />
                     <Scatter name="Assets" data={assetPoints} shape={<AssetDot />} />
-                    <Scatter name="Optimal" data={[optPoint]} shape={<OptimalDot />} />
+                    {optPoint && <Scatter name="Highest sample Sharpe" data={[optPoint]} shape={<OptimalDot />} />}
                     <Legend formatter={(value) => (
                       <span style={{ color: 'var(--muted)', fontSize: '11px' }}>{value}</span>
                     )} />
@@ -898,7 +890,7 @@ export default function OptimizerPage() {
                     <tbody>
                       {sortedBenchmark.map((row) => {
                         const isActive = row.method === method;
-                        const isBest = row.sharpe === bestSharpe;
+                        const isBest = row.sharpe !== null && row.sharpe === bestSharpe;
                         return (
                           <tr key={row.method}
                             onClick={() => {
@@ -938,11 +930,11 @@ export default function OptimizerPage() {
                                 fontFamily: 'var(--font-mono)',
                                 color: isBest ? 'hsl(50 100% 60%)' : 'var(--foreground)',
                               }}>
-                              {row.sharpe.toFixed(2)}
+                              {row.sharpe?.toFixed(2) ?? "N/A"}
                             </td>
                             <td className="px-5 py-3 text-right text-xs"
                               style={{ fontFamily: 'var(--font-mono)', color: 'var(--muted)' }}>
-                              {row.sortino.toFixed(2)}
+                              {row.sortino?.toFixed(2) ?? "N/A"}
                             </td>
                             <td className="px-5 py-3 text-right text-xs"
                               style={{ fontFamily: 'var(--font-mono)', color: 'var(--red)' }}>
